@@ -545,6 +545,7 @@ jobs:
           version: '502.0.0'
 
       - name: 🚀 Deploy ${{ matrix.service_name }} to ${{ matrix.region }}
+        id: deploy
         run: |
           echo "Deploying ${{ matrix.service_name }} to region ${{ matrix.region }}"
           echo "Label: ${{ matrix.label }}"
@@ -573,11 +574,61 @@ jobs:
           # Use environment variables for entrypoint configuration (ENTRYPOINT_PROVIDER)
           ENV_VARS="GOOGLE_CLOUD_PROJECT_NUMBER=$PROJECT_NUMBER,GOOGLE_CLOUD_PROJECT_ID=$PROJECT_ID,DEPLOY_REGION=$DEPLOY_REGION,ENTRYPOINT_PROVIDER=gcp"
           
-          gcloud run services update "${{ matrix.service_name }}" \
+          # `services update` keeps whatever traffic block the service already
+          # has. Once traffic is pinned to a revision by name (a tagged test
+          # revision, a manual rollback), every later deploy creates a revision
+          # that gets 0% of traffic while this step still reports success.
+          # explorer-core-us served one revision from 2026-11-08 to 2026-12-08
+          # that way, through six "successful" deploys. So capture the revision
+          # this deploy created, route traffic back to the latest revision, and
+          # let the next step prove that revision is the one serving.
+          NEW_REVISION=$(gcloud run services update "${{ matrix.service_name }}" \
             --image "$IMAGE:$IMAGE_TAG" \
             --region "${{ matrix.region }}" \
             --project "$PROJECT_ID" \
-            --update-env-vars "$ENV_VARS"
+            --update-env-vars "$ENV_VARS" \
+            --format='value(status.latestCreatedRevisionName)')
+          echo "Revision created by this deploy: $NEW_REVISION"
+
+          gcloud run services update-traffic "${{ matrix.service_name }}" \
+            --region "${{ matrix.region }}" \
+            --project "$PROJECT_ID" \
+            --to-latest
+
+          echo "revision=$NEW_REVISION" >> "$GITHUB_OUTPUT"
+
+      - name: ✅ Verify ${{ matrix.service_name }} serves the new revision
+        env:
+          SERVICE: ${{ matrix.service_name }}
+          REGION: ${{ matrix.region }}
+          PROJECT_ID: ${{ needs.prepare.outputs.project_id }}
+          NEW_REVISION: ${{ steps.deploy.outputs.revision }}
+        run: |
+          set -eo pipefail
+          if [ -z "$NEW_REVISION" ]; then
+            echo "::error title=Deploy verification::The deploy step did not report the revision it created."
+            exit 1
+          fi
+
+          # One "percent,revision" line per traffic entry that carries a share.
+          # Tag-only entries have no percent and are dropped, so a service that
+          # is fully on the new revision yields exactly one line.
+          SERVING=$(gcloud run services describe "$SERVICE" \
+            --region "$REGION" \
+            --project "$PROJECT_ID" \
+            --flatten='status.traffic[]' \
+            --format='csv[no-heading](status.traffic.percent,status.traffic.revisionName)' \
+            | awk -F, '$1 > 0')
+
+          if [ "$SERVING" != "100,$NEW_REVISION" ]; then
+            echo "::error title=Deploy not serving::$SERVICE in $REGION is not serving $NEW_REVISION (serving: $(echo "$SERVING" | tr '\n' ' '))"
+            gcloud run services describe "$SERVICE" \
+              --region "$REGION" \
+              --project "$PROJECT_ID" \
+              --format='yaml(spec.traffic,status.traffic)'
+            exit 1
+          fi
+          echo "✅ $NEW_REVISION is serving 100% of $SERVICE traffic in $REGION"
 
       - name: 📊 Deployment Summary for ${{ matrix.label }}
         run: |
