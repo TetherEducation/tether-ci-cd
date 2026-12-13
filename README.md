@@ -16,3 +16,16 @@ Push your changes to dev or a separate branch. Once you are done with all your c
 ## Workflows
 
 Descriptions of our current workflows.
+
+### Explorer Cloud Run deployments
+
+Both `deploy-explorer-docker` workflows publish their existing image tags and
+deploy the exact linux/amd64 image built for each region. Each deployment
+checks the revision's digest, readiness and allocated traffic against the
+service's routing policy. A split with 20% on latest keeps 20% on the new
+revision. A named rollback with no traffic on latest stops the deployment
+before the service update and, for Django, before that region's migrations.
+Review the routing policy before retrying. The workflows never reset traffic.
+
+Run `python -m unittest discover -s tests` with Python 3 and PyYAML to test
+the deployment steps without connecting to Cloud Run.
