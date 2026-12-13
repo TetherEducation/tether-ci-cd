@@ -44,6 +44,16 @@ jobs:
 | `deploy-explorer-docker.yml`        | Deploy multi-region a Cloud Run         | [Ver](docs/deploys/deploy-explorer-docker.md)        |
 | `deploy-explorer-docker-django.yml` | Deploy Django a Cloud Run + migraciones | [Ver](docs/deploys/deploy-explorer-docker-django.md) |
 
+Ambos flujos comprueban que la nueva revisión esté lista, use el digest
+linux/amd64 de la compilación y reciba el porcentaje asignado a la última
+revisión. Si todo el tráfico apunta a revisiones fijas, se detiene el despliegue
+antes de actualizar el servicio o ejecutar las migraciones de esa región.
+Revisa la distribución antes de reintentar. Los flujos conservan las rutas
+existentes.
+
+Para probar ambos flujos sin acceder a Cloud Run, ejecuta
+`python -m unittest discover -s tests` con Python 3 y PyYAML.
+
 ### Actions (GCP GCS)
 
 | Action           | Descripcion                                              | Doc                                  |

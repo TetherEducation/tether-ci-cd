@@ -408,6 +408,7 @@ jobs:
           } >> $GITHUB_OUTPUT
 
       - name: 🏗️ Build and Push Docker image for ${{ matrix.image_name }}
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -423,6 +424,47 @@ jobs:
             ${{ needs.prepare.outputs.artifact_registry }}/${{ needs.prepare.outputs.project_id }}/${{ needs.prepare.outputs.repository }}/${{ matrix.image_name }}:${{ needs.prepare.outputs.image_tag }}
             ${{ needs.prepare.outputs.artifact_registry }}/${{ needs.prepare.outputs.project_id }}/${{ needs.prepare.outputs.repository }}/${{ matrix.image_name }}:latest
             ${{ needs.prepare.outputs.artifact_registry }}/${{ needs.prepare.outputs.project_id }}/${{ needs.prepare.outputs.repository }}/${{ matrix.image_name }}:${{ inputs.environment }}-latest
+
+      - name: Resolve Cloud Run image from the build digest
+        id: resolve
+        shell: python
+        env:
+          IMAGE: ${{ needs.prepare.outputs.artifact_registry }}/${{ needs.prepare.outputs.project_id }}/${{ needs.prepare.outputs.repository }}/${{ matrix.image_name }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          # Buildx can publish an OCI index with attestations. Cloud Run reports
+          # the linux/amd64 image digest, which differs from the index digest.
+          image, digest = os.environ["IMAGE"], os.environ["DIGEST"]
+          manifest = json.loads(subprocess.check_output([
+              "docker", "buildx", "imagetools", "inspect", f"{image}@{digest}", "--raw"
+          ]))
+          if "manifests" in manifest:
+              candidates = [item["digest"] for item in manifest["manifests"]
+                            if item.get("platform", {}).get("os") == "linux"
+                            and item["platform"].get("architecture") == "amd64"]
+              if len(candidates) != 1:
+                  raise SystemExit("Expected a single linux/amd64 image in the build index")
+              digest = candidates[0]
+          elif "config" not in manifest:
+              raise SystemExit("Missing image manifest")
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              raise SystemExit("Invalid image digest")
+          Path(os.environ["RUNNER_TEMP"], "image.txt").write_text(f"{image}@{digest}")
+
+      # A matrix job's scalar output would let the last build win across images.
+      - name: Save the immutable image for its regions
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-run-${{ inputs.environment }}-${{ inputs.service_name }}-${{ matrix.image_name }}
+          path: ${{ runner.temp }}/image.txt
+          if-no-files-found: error
+          overwrite: true
 
   # Migrations run on EVERY deploy (no file-change detection). Detecting
   # "changed migration files" via git diff proved unsafe: a failed run swallows
@@ -463,6 +505,14 @@ jobs:
             echo "⚠️  Make sure migration_job_name is set in deployment config for this service"
             exit 1
           fi
+
+          # Avoid migrating a service held on an intentional rollback.
+          gcloud run services describe "${{ matrix.service_name }}" \
+            --region "${{ matrix.region }}" --project "$PROJECT_ID" \
+            --format='json(spec.traffic)' | jq -e 'any(.spec.traffic[]; .latestRevision and .percent > 0)' >/dev/null || {
+              echo "::error::Could not confirm traffic follows latest for ${{ matrix.service_name }}. Check the routing policy before migrating."
+              exit 1
+            }
 
           # Cloud Run jobs resolve mutable tags (:latest) to a digest only when
           # the job spec is updated, NOT per execution — so the job must be
@@ -544,51 +594,102 @@ jobs:
         with:
           version: '502.0.0'
 
-      - name: 🚀 Deploy ${{ matrix.service_name }} to ${{ matrix.region }}
-        run: |
-          echo "Deploying ${{ matrix.service_name }} to region ${{ matrix.region }}"
-          echo "Label: ${{ matrix.label }}"
-          
-          # Reuse variables from prepare job
-          PROJECT_ID="${{ needs.prepare.outputs.project_id }}"
-          PROJECT_NUMBER="${{ needs.prepare.outputs.project_number }}"
-          ARTIFACT_REGISTRY_HOST="${{ needs.prepare.outputs.artifact_registry }}"
-          ARTIFACT_REGISTRY_REPOSITORY="${{ needs.prepare.outputs.repository }}"
-          IMAGE_TAG="${{ needs.prepare.outputs.image_tag }}"
-          
-          # Use image_name from service matrix
-          echo "Using image from service matrix: ${{ matrix.image_name }}"
-          
-          # Construct image path using image_name from service matrix
-          IMAGE="${ARTIFACT_REGISTRY_HOST}/${PROJECT_ID}/${ARTIFACT_REGISTRY_REPOSITORY}/${{ matrix.image_name }}"
-          
-          # Determine DEPLOY_REGION based on label
-          if [ "${{ matrix.label }}" = "europe" ] || [ "${{ matrix.label }}" = "eu" ]; then
-            DEPLOY_REGION="europe"
-          else
-            DEPLOY_REGION="default"
-          fi
-          
-          # Build env vars string (only update what's needed, preserve existing Cloud Run vars like K_SERVICE, K_REVISION, PORT, GOOGLE_CLOUD_PROJECT)
-          # Use environment variables for entrypoint configuration (ENTRYPOINT_PROVIDER)
-          ENV_VARS="GOOGLE_CLOUD_PROJECT_NUMBER=$PROJECT_NUMBER,GOOGLE_CLOUD_PROJECT_ID=$PROJECT_ID,DEPLOY_REGION=$DEPLOY_REGION,ENTRYPOINT_PROVIDER=gcp"
-          
-          gcloud run services update "${{ matrix.service_name }}" \
-            --image "$IMAGE:$IMAGE_TAG" \
-            --region "${{ matrix.region }}" \
-            --project "$PROJECT_ID" \
-            --update-env-vars "$ENV_VARS"
+      - name: Get the image from this run's build
+        uses: actions/download-artifact@v4
+        with:
+          name: cloud-run-${{ inputs.environment }}-${{ inputs.service_name }}-${{ matrix.image_name }}
+          path: ${{ runner.temp }}/release
 
-      - name: 📊 Deployment Summary for ${{ matrix.label }}
+      - name: Deploy and verify ${{ matrix.service_name }} in ${{ matrix.region }}
+        id: deploy
+        shell: python
+        env:
+          SERVICE: ${{ matrix.service_name }}
+          REGION: ${{ matrix.region }}
+          LABEL: ${{ matrix.label }}
+          PROJECT_ID: ${{ needs.prepare.outputs.project_id }}
+          PROJECT_NUMBER: ${{ needs.prepare.outputs.project_number }}
+          IMAGE: ${{ needs.prepare.outputs.artifact_registry }}/${{ needs.prepare.outputs.project_id }}/${{ needs.prepare.outputs.repository }}/${{ matrix.image_name }}
         run: |
-          ARTIFACT_REGISTRY_HOST="${{ needs.prepare.outputs.artifact_registry }}"
-          PROJECT_ID="${{ needs.prepare.outputs.project_id }}"
-          ARTIFACT_REGISTRY_REPOSITORY="${{ needs.prepare.outputs.repository }}"
-          IMAGE_PATH="${ARTIFACT_REGISTRY_HOST}/${PROJECT_ID}/${ARTIFACT_REGISTRY_REPOSITORY}/${{ matrix.image_name }}"
-          
-          echo "### 🚀 Cloud Run Deployment - ${{ matrix.label }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Service:** ${{ matrix.service_name }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Region:** ${{ matrix.region }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Image:** \`${IMAGE_PATH}:${{ needs.prepare.outputs.image_tag }}\`" >> $GITHUB_STEP_SUMMARY
+          import json
+          import os
+          import re
+          import subprocess
+          from collections import Counter
+          from pathlib import Path
 
+          service, region = os.environ["SERVICE"], os.environ["REGION"]
+          project = os.environ["PROJECT_ID"]
+          image = Path(os.environ["RUNNER_TEMP"], "release", "image.txt").read_text().strip()
+
+          def fail(reason):
+              print(f"::error title=Cloud Run deployment::{service} in {region}: {reason}")
+              raise SystemExit(1)
+
+          def run(*args):
+              return subprocess.check_output([
+                  "gcloud", "run", *args, "--region", region, "--project", project
+              ], text=True).strip()
+
+          def describe():
+              return json.loads(run("services", "describe", service,
+                  "--format=json(spec.traffic,status.traffic,status.latestCreatedRevisionName,"
+                  "status.latestReadyRevisionName,status.conditions)"))
+
+          def ready(status):
+              return any(c["type"] == "Ready" and c["status"] == "True"
+                         for c in status.get("conditions", []))
+
+          def shares(targets, latest=None):
+              result = Counter()
+              for target in targets:
+                  percent = target.get("percent", 0)
+                  if not percent:  # A tag can route requests without a traffic allocation.
+                      continue
+                  name = target.get("revisionName")
+                  if latest and target.get("latestRevision"):
+                      name = latest
+                  if not name or percent < 0:
+                      fail("Invalid traffic target")
+                  result[name] += percent
+              if sum(result.values()) != 100:
+                  fail(f"Incomplete traffic allocation: {dict(result)}")
+              return result
+
+          if not re.fullmatch(re.escape(os.environ["IMAGE"]) + r"@sha256:[0-9a-f]{64}", image):
+              fail("Missing or mismatched build image")
+          # A named pin can be a rollback. Never change the traffic policy here.
+          policy = shares(describe()["spec"]["traffic"], "LATEST")
+          if not policy["LATEST"]:
+              fail(f"No traffic follows latest. Review the pin or rollback before deploying: {dict(policy)}")
+
+          label = "europe" if os.environ["LABEL"] in ("europe", "eu") else "default"
+          env = (f"GOOGLE_CLOUD_PROJECT_NUMBER={os.environ['PROJECT_NUMBER']},"
+                 f"GOOGLE_CLOUD_PROJECT_ID={project},DEPLOY_REGION={label},ENTRYPOINT_PROVIDER=gcp")
+          revision = run("services", "update", service, "--image", image,
+                         "--update-env-vars", env, "--format=value(status.latestCreatedRevisionName)")
+          if not revision.startswith(service + "-"):
+              fail("Update did not return a revision for this service")
+
+          rev = json.loads(run("revisions", "describe", revision,
+              "--format=json(status.imageDigest,status.conditions)"))["status"]
+          if not ready(rev) or rev.get("imageDigest") != image:
+              fail(f"{revision} is not ready with {image}. Actual image: {rev.get('imageDigest')}")
+
+          current = describe()
+          status = current["status"]
+          if (not ready(status) or status.get("latestCreatedRevisionName") != revision
+                  or status.get("latestReadyRevisionName") != revision):
+              fail(f"Expected {revision} to be the latest ready revision. "
+                   f"Created: {status.get('latestCreatedRevisionName')}, ready: {status.get('latestReadyRevisionName')}")
+          if shares(current["spec"]["traffic"], "LATEST") != policy:
+              fail("Traffic policy changed during deployment. Check for another operation")
+          expected = shares(current["spec"]["traffic"], revision)
+          actual = shares(status["traffic"])
+          if actual != expected:
+              fail(f"Traffic mismatch for {revision}. Expected {dict(expected)}, got {dict(actual)}")
+
+          result = f"{service} in {region}: {revision} serves {actual[revision]}% with `{image}`"
+          print(result)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"### Cloud Run deployment\n\n{result}", file=summary)
