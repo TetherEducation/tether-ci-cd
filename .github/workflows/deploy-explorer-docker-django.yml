@@ -40,6 +40,10 @@ on:
         required: false
         type: boolean
         default: false
+      core_buildkit:
+        description: 'Build the GCP-only Core Dockerfile with a private dependency secret mount'
+        type: boolean
+        default: false
       docker_build_args:
         description: 'Docker build arguments as multi-line string'
         required: false
@@ -382,7 +386,47 @@ jobs:
           skip-extraction: false
       # ====================================================================
 
+      # The shared workflow must also accept the old Core Dockerfile until
+      # the corresponding caller change ships in that environment.
+      - name: Check Core build contract
+        if: github.repository == 'TetherEducation/core' || inputs.core_buildkit
+        id: core_contract
+        shell: python
+        env:
+          ENABLED: ${{ inputs.core_buildkit }}
+          SERVICE: ${{ inputs.service_name }}
+          CUSTOM_ARGS: ${{ inputs.docker_build_args != '' }}
+          HAS_TOKEN: ${{ secrets.GH_PAT != '' }}
+        run: |
+          import os
+          from pathlib import Path
+
+          core = os.environ["GITHUB_REPOSITORY"].lower() == "tethereducation/core"
+          enabled = os.environ["ENABLED"] == "true"
+          if not core or os.environ["SERVICE"] != "core":
+              raise SystemExit("core_buildkit is reserved for the Core service")
+          mounted = "id=github_token" in Path("Dockerfile").read_text()
+          if mounted != enabled:
+              raise SystemExit("Core Dockerfile and core_buildkit input must change together")
+          if enabled and (os.environ["CUSTOM_ARGS"] == "true" or os.environ["HAS_TOKEN"] != "true"):
+              raise SystemExit("Core requires GH_PAT and does not accept custom build arguments")
+
+      - name: Nonsecret Core build arguments
+        if: inputs.core_buildkit
+        id: core_args
+        env:
+          TARGET: ${{ inputs.environment }}
+        run: |
+          {
+            echo 'args<<EOF'
+            echo "INPUT_ENVIRONMENT=$TARGET"
+            echo 'INPUT_DEPLOY_REGION=default'
+            echo 'INPUT_PROVIDER=gcp'
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - name: 🔧 Prepare Docker Build Args
+        if: ${{ !inputs.core_buildkit }}
         id: build_args
         run: |
           if [ -n "${{ inputs.docker_build_args }}" ] && [ "${{ inputs.docker_build_args }}" != "" ]; then
@@ -413,7 +457,8 @@ jobs:
         with:
           context: .
           push: true
-          build-args: ${{ steps.build_args.outputs.args }}
+          build-args: ${{ inputs.core_buildkit && steps.core_args.outputs.args || steps.build_args.outputs.args }}
+          secrets: ${{ inputs.core_buildkit && format('github_token={0}', secrets.GH_PAT) || '' }}
           cache-from: |
             type=gha,scope=${{ matrix.image_name }}
             type=registry,ref=${{ needs.prepare.outputs.artifact_registry }}/${{ needs.prepare.outputs.project_id }}/${{ needs.prepare.outputs.repository }}/${{ matrix.image_name }}:cache
@@ -494,80 +539,84 @@ jobs:
         with:
           version: '502.0.0'
 
-      - name: 📌 Pin migration job to this release image for ${{ matrix.label }}
+      - name: Get the image from this run's build
+        uses: actions/download-artifact@v4
+        with:
+          name: cloud-run-${{ inputs.environment }}-${{ inputs.service_name }}-${{ matrix.image_name }}
+          path: ${{ runner.temp }}/release
+
+      - name: Migrate and verify the built image for ${{ matrix.label }}
+        id: migrate
+        shell: python
+        env:
+          PROJECT_ID: ${{ needs.prepare.outputs.project_id }}
+          REGION: ${{ matrix.region }}
+          SERVICE: ${{ matrix.service_name }}
+          JOB: ${{ matrix.migration_job_name }}
+          IMAGE: ${{ needs.prepare.outputs.artifact_registry }}/${{ needs.prepare.outputs.project_id }}/${{ needs.prepare.outputs.repository }}/${{ matrix.image_name }}
+          CORE: ${{ github.repository == 'TetherEducation/core' && inputs.service_name == 'core' }}
         run: |
-          PROJECT_ID="${{ needs.prepare.outputs.project_id }}"
-          JOB_NAME="${{ matrix.migration_job_name }}"
-          IMAGE="${{ needs.prepare.outputs.artifact_registry }}/${PROJECT_ID}/${{ needs.prepare.outputs.repository }}/${{ matrix.image_name }}:${{ needs.prepare.outputs.image_tag }}"
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
 
-          if [ -z "$JOB_NAME" ] || [ "$JOB_NAME" = "null" ]; then
-            echo "❌ Migration job name not found for label ${{ matrix.label }}"
-            echo "⚠️  Make sure migration_job_name is set in deployment config for this service"
-            exit 1
-          fi
+          job, service = os.environ["JOB"], os.environ["SERVICE"]
+          core = os.environ["CORE"] == "true"
+          image = Path(os.environ["RUNNER_TEMP"], "release", "image.txt").read_text().strip()
+          if not re.fullmatch(re.escape(os.environ["IMAGE"]) + r"@sha256:[0-9a-f]{64}", image):
+              raise SystemExit("Missing or mismatched build image")
+          if job in ("", "null"):
+              raise SystemExit("Missing migration job")
 
-          # Avoid migrating a service held on an intentional rollback.
-          gcloud run services describe "${{ matrix.service_name }}" \
-            --region "${{ matrix.region }}" --project "$PROJECT_ID" \
-            --format='json(spec.traffic)' | jq -e 'any(.spec.traffic[]; .latestRevision and .percent > 0)' >/dev/null || {
-              echo "::error::Could not confirm traffic follows latest for ${{ matrix.service_name }}. Check the routing policy before migrating."
-              exit 1
-            }
+          def run(*args):
+              # Never print service, job or execution payloads, which can contain credentials.
+              return json.loads(subprocess.check_output([
+                  "gcloud", "run", *args, "--region", os.environ["REGION"],
+                  "--project", os.environ["PROJECT_ID"], "--format=json"
+              ], text=True))
 
-          # Cloud Run jobs resolve mutable tags (:latest) to a digest only when
-          # the job spec is updated, NOT per execution — so the job must be
-          # pointed at this release's immutable tag before every execution.
-          echo "Pinning job $JOB_NAME to image $IMAGE"
-          if ! gcloud run jobs update "$JOB_NAME" \
-            --image "$IMAGE" \
-            --region "${{ matrix.region }}" \
-            --project "$PROJECT_ID"; then
-            echo "❌ Failed to update migration job image"
-            echo "⚠️  If the job does not exist, create it via infrastructure tooling before deploying"
-            exit 1
-          fi
+          def env(container):
+              return {e["name"]: e for e in container.get("env", [])}
 
-      - name: 🗄️ Run Database Migrations for ${{ matrix.label }}
-        run: |
-          echo "Running migrations for region: ${{ matrix.region }}, label: ${{ matrix.label }}"
+          # Keep intentional rollbacks intact, including before database changes.
+          spec = run("services", "describe", service)["spec"]
+          if not any(t.get("latestRevision") and t.get("percent", 0) > 0 for t in spec["traffic"]):
+              raise SystemExit(f"No traffic follows latest for {service}. Review the routing policy before migrating")
+          flags = []
+          if core:
+              settings = env(spec["template"]["spec"]["containers"][0])
+              ref = settings.get("EXTERNALS_API_KEY", {}).get("valueFrom", {}).get("secretKeyRef", {})
+              if (settings.get("SECRET_SOURCE", {}).get("value") != "gcp"
+                      or ref.get("name") != "explorer-core-externals-api-key" or not ref.get("key")):
+                  raise SystemExit("Core requires GCP settings and the external key mount before migration")
+              flags.append("--update-env-vars=SECRET_SOURCE=gcp")
 
-          PROJECT_ID="${{ needs.prepare.outputs.project_id }}"
-          JOB_NAME="${{ matrix.migration_job_name }}"
+          pinned = run("jobs", "update", job, "--image", image, *flags)
+          generation = str(pinned["metadata"]["generation"])
 
-          echo "Executing migration job: $JOB_NAME"
-          if ! gcloud run jobs execute "$JOB_NAME" \
-            --region "${{ matrix.region }}" \
-            --project "$PROJECT_ID" \
-            --wait; then
-            echo "❌ Migration job execution failed — deploy will NOT proceed"
-            echo "📋 View executions: gcloud run jobs executions list --job=$JOB_NAME --region=${{ matrix.region }} --project=$PROJECT_ID"
-            exit 1
-          fi
+          def check(container):
+              if container.get("image") != image:
+                  raise SystemExit(f"Unexpected migration image on {job}")
+              if core and env(container).get("SECRET_SOURCE", {}).get("value") != "gcp":
+                  raise SystemExit(f"Missing GCP settings on {job}")
 
-          echo "✅ Migrations completed successfully for ${{ matrix.label }}"
+          check(pinned["spec"]["template"]["spec"]["template"]["spec"]["containers"][0])
 
-      - name: 🔎 Verify no pending migrations for ${{ matrix.label }}
-        run: |
-          PROJECT_ID="${{ needs.prepare.outputs.project_id }}"
-          JOB_NAME="${{ matrix.migration_job_name }}"
-
-          # Compare applied migrations in the database against the migrations
-          # shipped in this release's image. Exits non-zero if any are pending
-          # (django migrate --check via the entrypoint's generic 'run' command;
-          # the --args override applies to this execution only).
-          echo "Verifying database schema is current for ${{ matrix.label }}"
-          if ! gcloud run jobs execute "$JOB_NAME" \
-            --region "${{ matrix.region }}" \
-            --project "$PROJECT_ID" \
-            --args "run,python3,manage.py,migrate_schemas,--check" \
-            --wait; then
-            echo "❌ Database schema is NOT current: pending migrations remain after the migration job ran"
-            echo "🚫 Blocking deploy — deploying code against a stale schema causes runtime 500s"
-            echo "📋 Inspect: gcloud run jobs executions list --job=$JOB_NAME --region=${{ matrix.region }} --project=$PROJECT_ID"
-            exit 1
-          fi
-
-          echo "✅ Schema verified current for ${{ matrix.label }} — safe to deploy"
+          # A concurrent release may update the shared job between migrations
+          # and the schema check. Verify each execution, including its generation.
+          for action, options in [
+              ("migrate", []),
+              ("verify", ["--args", "run,python3,manage.py,migrate_schemas,--check"]),
+          ]:
+              if str(run("jobs", "describe", job)["metadata"]["generation"]) != generation:
+                  raise SystemExit(f"{job} changed before {action}")
+              print(f"Running {action} for {job} on {image}", flush=True)
+              execution = run("jobs", "execute", job, "--wait", *options)
+              if execution["metadata"]["labels"].get("run.googleapis.com/jobGeneration") != generation:
+                  raise SystemExit(f"{job} changed during {action}")
+              check(execution["spec"]["template"]["spec"]["containers"][0])
 
   deploy:
     # Plain needs semantics: deploy runs ONLY if migrate succeeded. The previous
@@ -640,28 +689,33 @@ jobs:
               return any(c["type"] == "Ready" and c["status"] == "True"
                          for c in status.get("conditions", []))
 
-          def shares(targets, latest=None):
+          def routes(targets, latest=None):
               result = Counter()
+              tags = {}
               for target in targets:
                   percent = target.get("percent", 0)
-                  if not percent:  # A tag can route requests without a traffic allocation.
-                      continue
                   name = target.get("revisionName")
                   if latest and target.get("latestRevision"):
                       name = latest
                   if not name or percent < 0:
                       fail("Invalid traffic target")
-                  result[name] += percent
+                  # A direct URL can serve requests even at zero percent.
+                  if tag := target.get("tag"):
+                      if tag in tags:
+                          fail("Duplicate traffic tag")
+                      tags[tag] = name
+                  if percent:
+                      result[name] += percent
               if sum(result.values()) != 100:
                   fail(f"Incomplete traffic allocation: {dict(result)}")
-              return result
+              return result, tags
 
           if not re.fullmatch(re.escape(os.environ["IMAGE"]) + r"@sha256:[0-9a-f]{64}", image):
               fail("Missing or mismatched build image")
           # A named pin can be a rollback. Never change the traffic policy here.
-          policy = shares(describe()["spec"]["traffic"], "LATEST")
-          if not policy["LATEST"]:
-              fail(f"No traffic follows latest. Review the pin or rollback before deploying: {dict(policy)}")
+          policy = routes(describe()["spec"]["traffic"], "LATEST")
+          if not policy[0]["LATEST"]:
+              fail(f"No traffic follows latest. Review the pin or rollback before deploying: {dict(policy[0])}")
 
           label = "europe" if os.environ["LABEL"] in ("europe", "eu") else "default"
           env = (f"GOOGLE_CLOUD_PROJECT_NUMBER={os.environ['PROJECT_NUMBER']},"
@@ -682,10 +736,12 @@ jobs:
                   or status.get("latestReadyRevisionName") != revision):
               fail(f"Expected {revision} to be the latest ready revision. "
                    f"Created: {status.get('latestCreatedRevisionName')}, ready: {status.get('latestReadyRevisionName')}")
-          if shares(current["spec"]["traffic"], "LATEST") != policy:
+          if routes(current["spec"]["traffic"], "LATEST") != policy:
               fail("Traffic policy changed during deployment. Check for another operation")
-          expected = shares(current["spec"]["traffic"], revision)
-          actual = shares(status["traffic"])
+          expected, tags = routes(current["spec"]["traffic"], revision)
+          actual, resolved_tags = routes(status["traffic"])
+          if tags != resolved_tags:
+              fail("Traffic tags do not resolve to their configured revisions")
           if actual != expected:
               fail(f"Traffic mismatch for {revision}. Expected {dict(expected)}, got {dict(actual)}")
 

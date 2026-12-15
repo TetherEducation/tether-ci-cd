@@ -27,5 +27,15 @@ revision. A named rollback with no traffic on latest stops the deployment
 before the service update and, for Django, before that region's migrations.
 Review the routing policy before retrying. The workflows never reset traffic.
 
+Deployment checks include tag targets even at zero percent traffic.
+Django migrations and schema checks must run on the same job generation
+and immutable image as the release. Serialize callers sharing a migration job.
+
+Publish this workflow before TetherEducation/core enables `core_buildkit: true`
+together with its Dockerfile secret mount. BuildKit receives `GH_PAT` as
+`github_token`. This option rejects custom build arguments. Core services
+must use GCP settings and mount the external key before migrations. The
+workflow sets `SECRET_SOURCE=gcp` on Core migration jobs.
+
 Run `python -m unittest discover -s tests` with Python 3 and PyYAML to test
 the deployment steps without connecting to Cloud Run.
