@@ -51,6 +51,14 @@ antes de actualizar el servicio o ejecutar las migraciones de esa región.
 Revisa la distribución antes de reintentar. Los flujos conservan las rutas
 existentes.
 
+La comprobación incluye los destinos de las etiquetas, incluso si reciben
+el 0 % del tráfico. En Django, las migraciones y la comprobación del esquema
+deben usar el mismo digest que el servicio. Serializa los despliegues que
+compartan un job de migración.
+
+Solo TetherEducation/core activa `core_buildkit: true` junto con su Dockerfile
+que monta el secreto `github_token`. Publica primero el workflow compartido.
+
 Para probar ambos flujos sin acceder a Cloud Run, ejecuta
 `python -m unittest discover -s tests` con Python 3 y PyYAML.
 

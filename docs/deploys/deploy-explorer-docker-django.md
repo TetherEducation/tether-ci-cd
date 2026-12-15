@@ -17,6 +17,7 @@ jobs:
       deployment_config_secret_name: deployment-config-staging
       service_name: core
       migration_job_key: core-run-migrations
+      core_buildkit: true
     secrets: inherit
 ```
 
@@ -32,7 +33,8 @@ jobs:
 | `deployment_config_secret_name`        | string  | Si        | -       | Secret con config          |
 | `service_name`                         | string  | Si        | -       | Key del servicio           |
 | `migration_job_key`                    | string  | Si        | -       | Key del job de migraciones |
-| `force_migrations`                     | boolean | No        | false   | Forzar migraciones         |
+| `force_migrations`                     | boolean | No        | false   | Obsoleto, se ignora        |
+| `core_buildkit`                        | boolean | No        | false   | Montaje BuildKit de Core   |
 | `docker_build_args`                    | string  | No        | -       | Build args custom          |
 
 ## Configuracion en Secret Manager
@@ -60,27 +62,17 @@ Similar a `deploy-explorer-docker`, pero incluye `jobs`:
 }
 ```
 
-## Jobs
+## Despliegue
 
-1. **prepare**: Lee config, genera matrices
-2. **build**: Build Docker con cache pip
-3. **check-migrations**: Detecta archivos de migracion cambiados
-4. **migrate**: Ejecuta Cloud Run Job (si hay migraciones)
-5. **deploy**: Deploy a Cloud Run
+1. El workflow lee la configuración de los servicios y genera las matrices por imagen y región.
+2. BuildKit compila cada imagen y guarda el digest linux/amd64 de esta ejecución.
+3. En cada región, el workflow comprueba que haya tráfico asignado a la última revisión. Configura el job con el digest guardado, aplica las migraciones y ejecuta `migrate_schemas --check`. Ambas ejecuciones deben usar la misma generación del job y el mismo digest.
+4. El despliegue empieza cuando todas las regiones pasan las comprobaciones. Verifica la revisión activa, el digest, las etiquetas y los porcentajes de tráfico.
 
-## Deteccion de migraciones
+Cada repositorio debe serializar los despliegues que usen el mismo job de migración.
 
-Busca cambios en archivos `migrations/*.py` (excluye `__init__.py`).
+## BuildKit en Core
 
-Si `force_migrations: true`, ejecuta siempre.
+Publica primero este workflow en la rama que usa Core. Activa `core_buildkit: true` en el mismo cambio que añade el montaje `id=github_token` al Dockerfile de TetherEducation/core. BuildKit recibe `GH_PAT` mediante ese montaje. La opción rechaza `docker_build_args` personalizados.
 
-## Cache Python
-
-Usa `buildkit-cache-dance` para cachear pip entre builds.
-
-## Caracteristicas
-
-- Migraciones automaticas o manuales
-- Deteccion inteligente de cambios
-- Multi-region
-- Cache pip optimizado
+Antes de migrar, el servicio de Core debe tener `SECRET_SOURCE=gcp` y la referencia a la clave externa de Secret Manager. El workflow también configura `SECRET_SOURCE=gcp` en el job de migración.

@@ -495,28 +495,33 @@ jobs:
               return any(c["type"] == "Ready" and c["status"] == "True"
                          for c in status.get("conditions", []))
 
-          def shares(targets, latest=None):
+          def routes(targets, latest=None):
               result = Counter()
+              tags = {}
               for target in targets:
                   percent = target.get("percent", 0)
-                  if not percent:  # A tag can route requests without a traffic allocation.
-                      continue
                   name = target.get("revisionName")
                   if latest and target.get("latestRevision"):
                       name = latest
                   if not name or percent < 0:
                       fail("Invalid traffic target")
-                  result[name] += percent
+                  # A direct URL can serve requests even at zero percent.
+                  if tag := target.get("tag"):
+                      if tag in tags:
+                          fail("Duplicate traffic tag")
+                      tags[tag] = name
+                  if percent:
+                      result[name] += percent
               if sum(result.values()) != 100:
                   fail(f"Incomplete traffic allocation: {dict(result)}")
-              return result
+              return result, tags
 
           if not re.fullmatch(re.escape(os.environ["IMAGE"]) + r"@sha256:[0-9a-f]{64}", image):
               fail("Missing or mismatched build image")
           # A named pin can be a rollback. Never change the traffic policy here.
-          policy = shares(describe()["spec"]["traffic"], "LATEST")
-          if not policy["LATEST"]:
-              fail(f"No traffic follows latest. Review the pin or rollback before deploying: {dict(policy)}")
+          policy = routes(describe()["spec"]["traffic"], "LATEST")
+          if not policy[0]["LATEST"]:
+              fail(f"No traffic follows latest. Review the pin or rollback before deploying: {dict(policy[0])}")
 
           label = "europe" if os.environ["LABEL"] in ("europe", "eu") else "default"
           env = (f"GOOGLE_CLOUD_PROJECT_NUMBER={os.environ['PROJECT_NUMBER']},"
@@ -537,10 +542,12 @@ jobs:
                   or status.get("latestReadyRevisionName") != revision):
               fail(f"Expected {revision} to be the latest ready revision. "
                    f"Created: {status.get('latestCreatedRevisionName')}, ready: {status.get('latestReadyRevisionName')}")
-          if shares(current["spec"]["traffic"], "LATEST") != policy:
+          if routes(current["spec"]["traffic"], "LATEST") != policy:
               fail("Traffic policy changed during deployment. Check for another operation")
-          expected = shares(current["spec"]["traffic"], revision)
-          actual = shares(status["traffic"])
+          expected, tags = routes(current["spec"]["traffic"], revision)
+          actual, resolved_tags = routes(status["traffic"])
+          if tags != resolved_tags:
+              fail("Traffic tags do not resolve to their configured revisions")
           if actual != expected:
               fail(f"Traffic mismatch for {revision}. Expected {dict(expected)}, got {dict(actual)}")
 
