@@ -56,7 +56,7 @@ class TestCloudRun(unittest.TestCase):
                 s["uses"] for s in jobs["build"]["steps"] if s.get("id") == "push"))
             names = [s["with"]["name"] for job in jobs.values() for s in job["steps"]
                      if "-artifact@" in s.get("uses", "")]
-            self.assertEqual(len(names), 2)
+            self.assertEqual(len(names), 3 if "migrate" in jobs else 2)
             self.assertEqual(len(set(names)), 1)
             self.assertIn("matrix.image_name", names[0])
             for job in jobs.values():
@@ -157,3 +157,103 @@ class TestCloudRun(unittest.TestCase):
 
     def test_missing_created_revision(self):
         self.deploy(revision="", error="did not return a revision")
+
+    def test_tag_removed_or_reassigned(self):
+        for updated in ([LATEST], [LATEST, dict(TAG, revisionName="demo-us-00003-other")]):
+            with self.subTest(updated=updated):
+                self.deploy(policy=[LATEST, TAG], after=updated, error="policy changed")
+
+    def test_tag_at_wrong_revision(self):
+        self.deploy(policy=[LATEST, TAG], actual=[dict(TAG, revisionName=NEW, percent=100)],
+                    error="Traffic tags")
+
+    def test_tag_tracks_latest(self):
+        self.deploy(policy=[dict(LATEST, tag="public")],
+                    actual=[{"tag": "public", "revisionName": NEW, "percent": 100}])
+
+    def test_merged_pin_and_alias_in_status(self):
+        self.deploy(policy=[dict(PIN, percent=70), TAG, dict(LATEST, percent=30)],
+                    actual=[dict(TAG, percent=70), {"revisionName": NEW, "percent": 30}])
+
+    def contract(self, *, enabled=True, mount=True, token=True, custom=False, service="core"):
+        source = "RUN --mount=type=secret,id=github_token,required=true pip install .\n" if mount else "FROM base\n"
+        with patch.object(Path, "read_text", return_value=source), patch.dict(
+                os.environ, GITHUB_REPOSITORY="TetherEducation/core", SERVICE=service,
+                ENABLED=str(enabled).lower(), HAS_TOKEN=str(token).lower(),
+                CUSTOM_ARGS=str(custom).lower()):
+            exec(script(JOBS[0], "build", "core_contract"), {})
+
+    def test_build_contract_and_legacy_rollout(self):
+        self.contract(enabled=False, mount=False)
+        self.contract()
+        for params in ({"enabled": False}, {"mount": False}, {"token": False},
+                       {"custom": True}, {"service": "users"}):
+            with self.subTest(params=params), self.assertRaises(SystemExit):
+                self.contract(**params)
+
+    def test_core_build_uses_secret_mount_only(self):
+        steps = {s["id"]: s for s in JOBS[0]["build"]["steps"] if "id" in s}
+        self.assertEqual("inputs.core_buildkit", steps["core_args"]["if"])
+        self.assertIn("!inputs.core_buildkit", steps["build_args"]["if"])
+        push = steps["push"]["with"]
+        self.assertIn("github_token={0}", push["secrets"])
+        self.assertIn("inputs.core_buildkit", push["secrets"])
+        self.assertIn("steps.core_args.outputs.args", push["build-args"])
+        self.assertNotIn("secrets.", push["build-args"] + steps["core_args"]["run"])
+        self.assertIn("INPUT_PROVIDER=gcp", steps["core_args"]["run"])
+
+    def migrate(self, *, policy=None, core=True, source="gcp", key=True, before="5",
+                executed="5", image=BUILT, job_source="gcp", expected_error=None):
+        service_env = [{"name": "SECRET_SOURCE", "value": source}]
+        if key:
+            service_env.append({"name": "EXTERNALS_API_KEY", "valueFrom": {"secretKeyRef": {
+                "name": "explorer-core-externals-api-key", "key": "latest"}}})
+        container = {"image": BUILT, "env": [{"name": "SECRET_SOURCE", "value": job_source}]}
+
+        def template(item):
+            return {"template": {"spec": item}}
+
+        service = {"spec": dict(template({"containers": [{"env": service_env}]}),
+                                traffic=policy or [LATEST])}
+        pinned = {"metadata": {"generation": 5}, "spec": template(template({"containers": [container]}))}
+        job = {"metadata": {"generation": before}}
+        execution = {"metadata": {"labels": {"run.googleapis.com/jobGeneration": executed}},
+                     "spec": template({"containers": [dict(container, image=image)]})}
+        data = [service, pinned, job, execution, job, execution]
+        with patch("subprocess.check_output", side_effect=map(json.dumps, data)) as cli, \
+                contextlib.redirect_stdout(io.StringIO()), \
+                patch.dict(os.environ, CORE=str(core).lower(), JOB="demo-migrations"):
+            with self.assertRaisesRegex(SystemExit, expected_error) if expected_error else contextlib.nullcontext():
+                exec(script(JOBS[0], "migrate", "migrate"), {})
+        return [call.args[0] for call in cli.call_args_list]
+
+    def test_migrate_verifies_same_build_and_schema(self):
+        commands = self.migrate(policy=[dict(LATEST, percent=10), dict(PIN, percent=90)])
+        self.assertEqual([cmd[3] for cmd in commands],
+                         ["describe", "update", "describe", "execute", "describe", "execute"])
+        self.assertIn("--update-env-vars=SECRET_SOURCE=gcp", commands[1])
+        self.assertEqual(BUILT, commands[1][commands[1].index("--image") + 1])
+        self.assertIn("run,python3,manage.py,migrate_schemas,--check", commands[-1])
+        for cmd in (commands[3], commands[-1]):
+            self.assertIn("--wait", cmd)
+
+    def test_other_django_service_preserves_settings(self):
+        commands = self.migrate(core=False, key=False, source="auto", job_source="auto")
+        self.assertNotIn("--update-env-vars=SECRET_SOURCE=gcp", commands[1])
+
+    def test_block_before_pinning_job(self):
+        for params, message in (({"policy": [PIN, TAG]}, "No traffic follows latest"),
+                                ({"source": "auto"}, "requires GCP"),
+                                ({"key": False}, "requires GCP")):
+            with self.subTest(params=params):
+                self.assertEqual(1, len(self.migrate(**params, expected_error=message)))
+        self.artifact.write_text(f"different@{CHILD}")
+        self.assertEqual([], self.migrate(expected_error="mismatched build image"))
+
+    def test_migration_change_stops_rollout(self):
+        for params, message, calls in (({"before": "7"}, "changed before", 3),
+                                       ({"executed": "7"}, "changed during", 4),
+                                       ({"image": f"{IMAGE}@{DIGEST}"}, "Unexpected migration image", 4),
+                                       ({"job_source": "auto"}, "Missing GCP", 2)):
+            with self.subTest(params=params):
+                self.assertEqual(calls, len(self.migrate(**params, expected_error=message)))
