@@ -66,7 +66,7 @@ Para probar ambos flujos sin acceder a Cloud Run, ejecuta
 
 | Action           | Descripcion                                              | Doc                                  |
 | ---------------- | -------------------------------------------------------- | ------------------------------------ |
-| `spa-sync-gcs`   | Sync SPA a GCS con index no-cache y opcional CDN invalidation | [Ver](docs/deploys/spa-sync-gcs.md) |
+| `spa-sync-gcs`   | Sube una SPA a GCS sin romper páginas abiertas, con index no-cache y opcional CDN invalidation | [Ver](docs/deploys/spa-sync-gcs.md) |
 
 ### Database
 
