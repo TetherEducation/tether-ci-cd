@@ -1,5 +1,6 @@
 """Exercise the actual reusable workflow steps offline with PyYAML and Python 3."""
 
+import ast
 import contextlib
 import io
 import json
@@ -15,6 +16,8 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 JOBS = [yaml.safe_load(p.read_text(encoding="utf-8"))["jobs"]
         for p in sorted(WORKFLOWS.glob("deploy-explorer-docker*.yml"))]
+ISOLATED = "${{ inputs.isolated_core_us && matrix.label == 'us' }}"
+LEGACY = "${{ !(inputs.isolated_core_us && matrix.label == 'us') }}"
 SERVICE = "demo-us"
 OLD = "demo-us-00001-old"
 NEW = "demo-us-00002-new"
@@ -30,6 +33,86 @@ READY = [{"type": "Ready", "status": "True"}]
 
 def script(jobs, job, step):
     return next(s["run"] for s in jobs[job]["steps"] if s.get("id") == step)
+
+
+class TestIsolatedCoreRelease(unittest.TestCase):
+    def test_opt_in_and_exclusive_login(self):
+        path = WORKFLOWS / "deploy-explorer-docker-django.yml"
+        workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        self.assertEqual("false", workflow["on"]["workflow_call"]["inputs"]["isolated_core_us"]["default"])
+        for name in ("prepare", "build", "migrate"):
+            self.assertEqual(JOBS[0][name]["environment"], "${{ inputs.environment }}")
+        self.assertEqual(JOBS[0]["prepare"]["steps"][-1]["if"], "${{ inputs.isolated_core_us }}")
+        job = JOBS[0]["deploy"]
+        self.assertIn("inputs.isolated_core_us && matrix.label == 'us' && 'mi-perfil-core-us-dev'", job["environment"])
+        steps = job["steps"]
+        self.assertEqual([s["if"] for s in steps], [LEGACY]*3 + [ISOLATED]*4 + [LEGACY, ISOLATED])
+        self.assertEqual(steps[0]["with"]["service_account"], "${{ needs.prepare.outputs.github_actions_service_account }}")
+        for step in steps[3:6]:
+            self.assertRegex(step["uses"], r"@[a-f0-9]{40}$")
+        auth, check, legacy, release = steps[-4:]
+        self.assertEqual(auth["id"], "core_us_auth")
+        self.assertEqual(auth["with"]["token_format"], "access_token")
+        self.assertEqual(auth["with"]["access_token_lifetime"], "900s")
+        self.assertFalse(auth["with"]["create_credentials_file"])
+        self.assertFalse(auth["with"]["export_environment_variables"])
+        self.assertNotIn("credentials_json", auth["with"])
+        self.assertNotIn("$", auth["with"]["service_account"])
+        self.assertTrue(auth["with"]["workload_identity_provider"].endswith("/mi-perfil-core-dev/providers/core-us-staging"))
+        self.assertEqual(check["env"], release["env"])
+        self.assertEqual(release["env"]["CLOUDSDK_AUTH_ACCESS_TOKEN"], "${{ steps.core_us_auth.outputs.access_token }}")
+        self.assertNotIn("CLOUDSDK_AUTH_ACCESS_TOKEN", legacy["env"])
+        self.assertNotIn("outputs.auth_token", str(job))
+
+    def test_target_before_migration(self):
+        guard = script(JOBS[0], "prepare", "core_us_target")
+        # Derive the accepted fixture from the literal allowlist, then vary each field.
+        fixtures = {node.targets[0].id: ast.literal_eval(node.value)
+                    for node in ast.parse(guard).body if isinstance(node, ast.Assign)
+                    and isinstance(node.value, ast.Dict)}
+        call = dict(fixtures["expected"], GITHUB_EVENT_NAME="push")
+        us = fixtures["us"]
+        eu = dict(us, label="eu", region="europe-west1", service_name="other-eu")
+        config = JOBS[0]["deploy"]["steps"][-1]["env"]
+        self.assertEqual([us[k] for k in ("label", "region", "service_name")],
+                         [config[k] for k in ("LABEL", "REGION", "SERVICE")])
+        self.assertEqual(call["CONFIG_NUMBER"], config["PROJECT_NUMBER"])
+        self.assertEqual(call["CONFIG_ID"], config["PROJECT_ID"])
+        self.assertEqual(config["IMAGE"], "/".join((call["REGISTRY_HOST"], call["CONFIG_ID"],
+                                                   call["IMAGE_REPOSITORY"], us["image_name"])))
+
+        def verify(env, matrix):
+            with patch.dict(os.environ, dict(env, MATRIX_JSON=json.dumps(matrix)), clear=True):
+                exec(guard, {})
+
+        verify(call, [us, eu])
+        verify(dict(call, GITHUB_EVENT_NAME="workflow_dispatch"), [us])
+        for key in call:
+            with self.subTest(key=key), self.assertRaises(SystemExit):
+                verify({**call, key:"unexpected"}, [us])
+        for rows in ([], [eu], [us, us], [us, dict(eu, label="US")],
+                     [dict(us, image_name="other")], [dict(us, region=eu["region"])]):
+            with self.subTest(rows=rows), self.assertRaises(SystemExit):
+                verify(call, rows)
+
+    def test_runtime_check_requires_dedicated_credentials(self):
+        step = next(s for s in JOBS[0]["deploy"]["steps"] if s.get("id") == "core_us_runtime")
+        source = step["run"]
+        runtime = next(node.comparators[0].value for node in ast.walk(ast.parse(source))
+                       if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name)
+                       and node.left.id == "account")
+        env = dict(step["env"], CLOUDSDK_AUTH_ACCESS_TOKEN="fixture")
+        with patch.dict(os.environ, env, clear=True), patch("subprocess.check_output", return_value=runtime) as cli:
+            exec(source, {})
+            self.assertEqual(cli.call_args.args[0][:4], ["gcloud", "run", "services", "describe"])
+            cli.return_value = "another-runtime"
+            with self.assertRaises(SystemExit):
+                exec(source, {})
+            cli.reset_mock()
+            del os.environ["CLOUDSDK_AUTH_ACCESS_TOKEN"]
+            with self.assertRaises(SystemExit):
+                exec(source, {})
+            cli.assert_not_called()
 
 
 class TestCloudRun(unittest.TestCase):
@@ -51,14 +134,20 @@ class TestCloudRun(unittest.TestCase):
         self.assertEqual(len(JOBS), 2)
         for ids in [("build", "resolve"), ("deploy", "deploy")]:
             self.assertEqual(script(JOBS[0], *ids), script(JOBS[1], *ids))
+        self.assertEqual(script(JOBS[0], "deploy", "deploy_core_us"), script(JOBS[1], "deploy", "deploy"))
         for jobs in JOBS:
             self.assertEqual("docker/build-push-action@v6", next(
                 s["uses"] for s in jobs["build"]["steps"] if s.get("id") == "push"))
-            names = [s["with"]["name"] for job in jobs.values() for s in job["steps"]
-                     if "-artifact@" in s.get("uses", "")]
-            self.assertEqual(len(names), 3 if "migrate" in jobs else 2)
-            self.assertEqual(len(set(names)), 1)
-            self.assertIn("matrix.image_name", names[0])
+            artifacts = [s for job in jobs.values() for s in job["steps"]
+                         if "-artifact@" in s.get("uses", "")]
+            names = [s["with"]["name"] for s in artifacts]
+            standard = "cloud-run-${{ inputs.environment }}-${{ inputs.service_name }}-${{ matrix.image_name }}"
+            expected = [standard] * (3 if "migrate" in jobs else 2)
+            if "migrate" in jobs:
+                expected.append("cloud-run-dev-core-explorer-core")
+                self.assertEqual(artifacts[-2]["if"], LEGACY)
+                self.assertEqual(artifacts[-1]["if"], ISOLATED)
+            self.assertEqual(names, expected)
             for job in jobs.values():
                 for step in job["steps"]:
                     self.assertNotIn("update-traffic", step.get("run", ""))

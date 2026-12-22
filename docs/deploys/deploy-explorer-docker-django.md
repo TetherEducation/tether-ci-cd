@@ -35,6 +35,7 @@ jobs:
 | `migration_job_key`                    | string  | Si        | -       | Key del job de migraciones |
 | `force_migrations`                     | boolean | No        | false   | Obsoleto, se ignora        |
 | `core_buildkit`                        | boolean | No        | false   | Montaje BuildKit de Core   |
+| `isolated_core_us`                     | boolean | No        | false   | Identidad dedicada para el despliegue de Core en EE. UU. |
 | `docker_build_args`                    | string  | No        | -       | Build args custom          |
 
 ## Configuracion en Secret Manager
@@ -76,3 +77,17 @@ Cada repositorio debe serializar los despliegues que usen el mismo job de migrac
 Publica primero este workflow en la rama que usa Core. Activa `core_buildkit: true` en el mismo cambio que añade el montaje `id=github_token` al Dockerfile de TetherEducation/core. BuildKit recibe `GH_PAT` mediante ese montaje. La opción rechaza `docker_build_args` personalizados.
 
 Antes de migrar, el servicio de Core debe tener `SECRET_SOURCE=gcp` y la referencia a la clave externa de Secret Manager. El workflow también configura `SECRET_SOURCE=gcp` en el job de migración.
+
+## Despliegue aislado de Core en DEV
+
+`isolated_core_us` se activa desde el workflow de Core en la rama `staging`.
+Antes de compilar o migrar, se valida que exista un único destino de EE. UU.
+y que coincidan el repositorio, la región, el proyecto y la imagen.
+La compilación, las migraciones y las otras regiones conservan sus identidades.
+
+Antes de activarlo, protege el entorno de despliegue, fija el workflow reutilizable
+al commit revisado y restringe la federación a ese commit y entorno.
+Comprueba los permisos de despliegue y la identidad de ejecución dedicada.
+La actualización usa un token de corta duración y se detiene si falla la
+autenticación o cambia la identidad esperada. En ese punto las migraciones
+pueden haberse aplicado. Revisa la revisión activa antes de reintentar.

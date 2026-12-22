@@ -44,6 +44,11 @@ on:
         description: 'Build the GCP-only Core Dockerfile with a private dependency secret mount'
         type: boolean
         default: false
+      isolated_core_us:
+        description: 'Use the dedicated release identity for the reviewed staging US Core deployment'
+        required: false
+        type: boolean
+        default: false
       docker_build_args:
         description: 'Docker build arguments as multi-line string'
         required: false
@@ -332,6 +337,47 @@ jobs:
             echo "$MISSING_JOB"
             exit 1
           fi
+
+      - name: Validate isolated Core target before build and migrations
+        id: core_us_target
+        if: ${{ inputs.isolated_core_us }}
+        shell: python
+        env:
+          MATRIX_JSON: ${{ steps.matrix.outputs.matrix }}
+          REQUEST_ENV: ${{ inputs.environment }}
+          REQUEST_SERVICE: ${{ inputs.service_name }}
+          BOOTSTRAP_ID: ${{ inputs.bootstrap_project_id }}
+          BOOTSTRAP_NUMBER: ${{ inputs.bootstrap_project_number }}
+          CONFIG_ID: ${{ steps.config.outputs.project_id }}
+          CONFIG_NUMBER: ${{ steps.config.outputs.project_number }}
+          REGISTRY_HOST: ${{ steps.config.outputs.artifact_registry }}
+          IMAGE_REPOSITORY: ${{ steps.config.outputs.repository }}
+        run: |
+          import json
+          import os
+
+          expected = {
+              "GITHUB_REPOSITORY": "TetherEducation/core",
+              "GITHUB_REPOSITORY_ID": "661758479",
+              "GITHUB_REPOSITORY_OWNER_ID": "108096821",
+              "GITHUB_REF": "refs/heads/staging",
+              "GITHUB_WORKFLOW_REF": "TetherEducation/core/.github/workflows/deploy-gcp-dev.yml@refs/heads/staging",
+              "REQUEST_ENV": "dev", "REQUEST_SERVICE": "core",
+              "BOOTSTRAP_ID": "tether-dev-v1", "CONFIG_ID": "tether-dev-v1",
+              "BOOTSTRAP_NUMBER": "566217767379", "CONFIG_NUMBER": "566217767379",
+              "REGISTRY_HOST": "us-central1-docker.pkg.dev", "IMAGE_REPOSITORY": "explorer-images",
+          }
+          if (any(os.getenv(key) != value for key, value in expected.items())
+                  or os.getenv("GITHUB_EVENT_NAME") not in {"push", "workflow_dispatch"}):
+              raise SystemExit("Unexpected isolated Core caller or configuration")
+          matrix = json.loads(os.environ["MATRIX_JSON"])
+          us = {"label": "us", "region": "us-central1", "service_name": "explorer-core-us",
+                "image_name": "explorer-core"}
+          # Reject ambiguous routing, including rows that could bypass the US guard.
+          candidates = [row for row in matrix if any(
+              row[key].strip().lower() == us[key] for key in ("label", "region", "service_name"))]
+          if len(candidates) != 1 or any(candidates[0][key] != val for key, val in us.items()):
+              raise SystemExit("Missing, duplicate or mismatched US Core target")
 
   build:
     needs: prepare
@@ -623,7 +669,7 @@ jobs:
     # always()/skipped pass-through let code ship against an unmigrated schema.
     needs: [prepare, build, migrate]
     runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
+    environment: ${{ inputs.isolated_core_us && matrix.label == 'us' && 'mi-perfil-core-us-dev' || inputs.environment }}
     permissions:
       contents: read
       id-token: write
@@ -633,24 +679,82 @@ jobs:
         include: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - name: 🔐 Authenticate to Google Cloud
+        if: ${{ !(inputs.isolated_core_us && matrix.label == 'us') }}
         uses: google-github-actions/auth@v2
         with:
           workload_identity_provider: ${{ needs.prepare.outputs.workload_identity_provider }}
           service_account: ${{ needs.prepare.outputs.github_actions_service_account }}
 
       - name: ⚙️ Set up Cloud SDK
+        if: ${{ !(inputs.isolated_core_us && matrix.label == 'us') }}
         uses: google-github-actions/setup-gcloud@v2
         with:
           version: '502.0.0'
 
       - name: Get the image from this run's build
+        if: ${{ !(inputs.isolated_core_us && matrix.label == 'us') }}
         uses: actions/download-artifact@v4
         with:
           name: cloud-run-${{ inputs.environment }}-${{ inputs.service_name }}-${{ matrix.image_name }}
           path: ${{ runner.temp }}/release
 
+      # No shared login, caller checkout or exported credential file in this cell.
+      - name: Install Cloud SDK for isolated US Core
+        if: ${{ inputs.isolated_core_us && matrix.label == 'us' }}
+        uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+        with:
+          version: '502.0.0'
+
+      - name: Fetch this run's US Core digest
+        if: ${{ inputs.isolated_core_us && matrix.label == 'us' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cloud-run-dev-core-explorer-core
+          path: ${{ runner.temp }}/release
+
+      - name: Request a short-lived US Core release account access token
+        id: core_us_auth
+        if: ${{ inputs.isolated_core_us && matrix.label == 'us' }}
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3
+        with:
+          project_id: tether-dev-v1
+          workload_identity_provider: projects/566217767379/locations/global/workloadIdentityPools/mi-perfil-core-dev/providers/core-us-staging
+          service_account: mi-perfil-core-release-dev@tether-dev-v1.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_lifetime: '900s'
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Verify the dedicated runtime before the isolated release
+        id: core_us_runtime
+        if: ${{ inputs.isolated_core_us && matrix.label == 'us' }}
+        shell: python
+        env: &core_us_release
+          SERVICE: explorer-core-us
+          REGION: us-central1
+          LABEL: us
+          PROJECT_ID: tether-dev-v1
+          PROJECT_NUMBER: '566217767379'
+          IMAGE: us-central1-docker.pkg.dev/tether-dev-v1/explorer-images/explorer-core
+          CLOUDSDK_AUTH_ACCESS_TOKEN: ${{ steps.core_us_auth.outputs.access_token }}
+        run: |
+          import os
+          import subprocess
+
+          token = os.getenv("CLOUDSDK_AUTH_ACCESS_TOKEN", "")
+          if not token or token != token.strip():
+              raise SystemExit("Missing release account access token")
+          account = subprocess.check_output([
+              "gcloud", "run", "services", "describe", os.environ["SERVICE"],
+              "--region", os.environ["REGION"], "--project", os.environ["PROJECT_ID"],
+              "--format=value(spec.template.spec.serviceAccountName)",
+          ], text=True).strip()
+          if account != "profile-core-web-dev@tether-dev-v1.iam.gserviceaccount.com":
+              raise SystemExit("US Core has not switched to its dedicated runtime identity")
+
       - name: Deploy and verify ${{ matrix.service_name }} in ${{ matrix.region }}
         id: deploy
+        if: ${{ !(inputs.isolated_core_us && matrix.label == 'us') }}
         shell: python
         env:
           SERVICE: ${{ matrix.service_name }}
@@ -659,7 +763,7 @@ jobs:
           PROJECT_ID: ${{ needs.prepare.outputs.project_id }}
           PROJECT_NUMBER: ${{ needs.prepare.outputs.project_number }}
           IMAGE: ${{ needs.prepare.outputs.artifact_registry }}/${{ needs.prepare.outputs.project_id }}/${{ needs.prepare.outputs.repository }}/${{ matrix.image_name }}
-        run: |
+        run: &deploy_and_verify |
           import json
           import os
           import re
@@ -749,3 +853,10 @@ jobs:
           print(result)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               print(f"### Cloud Run deployment\n\n{result}", file=summary)
+
+      - name: Deploy and verify isolated US Core
+        id: deploy_core_us
+        if: ${{ inputs.isolated_core_us && matrix.label == 'us' }}
+        shell: python
+        env: *core_us_release
+        run: *deploy_and_verify
